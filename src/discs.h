@@ -13,6 +13,7 @@ struct changer_track {
 struct changer_disc {
     uint8_t first_track;
     uint8_t track_count;
+    uint8_t data;
 };
 
 extern const struct changer_track changer_tracks[];

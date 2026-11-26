@@ -14,11 +14,14 @@ endif()
 
 pico_sdk_init()
 
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+
 set(CHANGER_DISCS
     "1:audio/disc1-track1.raw,audio/disc1-track2.raw"
     "2:audio/disc2.raw"
     "4:audio/disc4.raw"
-    CACHE STRING "Discs, one per slot: SLOT:TRACK[,TRACK...], slots 1-6, tracks 16-bit little-endian mono 44.1 kHz raw files")
+    "5:data:audio/disc5.mp3"
+    CACHE STRING "Discs, one per slot: SLOT:TRACK[,TRACK...] for an audio disc, tracks 16-bit little-endian mono 44.1 kHz raw files, or SLOT:data:FILE[,FILE...] for a data disc holding those files; slots 1-6")
 
 set(DISCS_ASM "")
 set(DISCS_TRACKS "")
@@ -28,18 +31,41 @@ set(DISCS_DECLARATIONS "")
 set(track_index 0)
 foreach(disc IN LISTS CHANGER_DISCS)
     string(REPLACE ":" ";" disc_fields "${disc}")
+    list(LENGTH disc_fields field_count)
     list(GET disc_fields 0 slot)
-    list(GET disc_fields 1 tracks)
     if(slot LESS 1 OR slot GREATER 6)
         message(FATAL_ERROR "CHANGER_DISCS: slot ${slot} isn't 1-6")
     endif()
-    string(REPLACE "," ";" tracks "${tracks}")
+    set(data 0)
+    if(field_count EQUAL 3)
+        list(GET disc_fields 1 kind)
+        if(NOT kind STREQUAL "data")
+            message(FATAL_ERROR "CHANGER_DISCS: slot ${slot} has kind ${kind}, only data is known")
+        endif()
+        list(GET disc_fields 2 files)
+        string(REPLACE "," ";" files "${files}")
+        set(file_paths "")
+        foreach(file IN LISTS files)
+            get_filename_component(file_path "${file}" ABSOLUTE BASE_DIR ${CMAKE_CURRENT_LIST_DIR})
+            list(APPEND file_paths "${file_path}")
+        endforeach()
+        set(image ${CMAKE_CURRENT_BINARY_DIR}/disc${slot}.iso)
+        add_custom_command(OUTPUT ${image}
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_LIST_DIR}/tools/mkiso.py ${image} DISC${slot} ${file_paths}
+            DEPENDS ${file_paths} ${CMAKE_CURRENT_LIST_DIR}/tools/mkiso.py
+            VERBATIM)
+        set(tracks ${image})
+        set(data 1)
+    else()
+        list(GET disc_fields 1 tracks)
+        string(REPLACE "," ";" tracks "${tracks}")
+    endif()
     list(LENGTH tracks track_count)
     if(track_count GREATER 8)
         message(FATAL_ERROR "CHANGER_DISCS: slot ${slot} has ${track_count} tracks, at most 8")
     endif()
     math(EXPR slot_index "${slot} - 1")
-    string(APPEND DISCS_SLOTS "    [${slot_index}] = { ${track_index}, ${track_count} },\n")
+    string(APPEND DISCS_SLOTS "    [${slot_index}] = { ${track_index}, ${track_count}, ${data} },\n")
     foreach(track IN LISTS tracks)
         get_filename_component(track_path "${track}" ABSOLUTE BASE_DIR ${CMAKE_CURRENT_LIST_DIR})
         string(APPEND DISCS_ASM "    .balign 4\ntrack_${track_index}:\n    .incbin \"${track_path}\"\ntrack_${track_index}_end:\n    .global track_${track_index}\n    .global track_${track_index}_end\n")

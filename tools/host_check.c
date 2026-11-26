@@ -1,4 +1,4 @@
-/* Drive the changer from a desktop over libusb as atapiusb.dll does: commands, status, optionally load a slot and wait for it, mechanism status, TOC, then play the disc and save the isochronous audio as a WAV. */
+/* Drive the changer from a desktop over libusb as atapiusb.dll does: commands, status, optionally load a slot and wait for it, mechanism status, TOC, then play an audio disc and save the isochronous audio as a WAV, or read a data disc with READ(10) and save it as an ISO, listing its root directory. */
 #include <libusb.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -17,6 +17,11 @@
 #define SECTOR_PACKETS 6
 #define SECTOR_BYTES   2352
 #define LOAD_POLL_MS   25
+#define DATA_SECTOR    2048
+#define READ_SECTORS   16
+#define CONTROL_DATA   0x40
+#define PRIMARY_VOLUME 16
+#define ROOT_RECORD    156
 #define LOAD_TIMEOUT_MS 16000
 
 static libusb_device_handle *device;
@@ -126,6 +131,58 @@ static void write_wav(const char *path, const uint8_t *samples, uint32_t bytes) 
     fclose(file);
 }
 
+static uint32_t le32(const uint8_t *at) {
+    return (uint32_t)at[0] | (uint32_t)at[1] << 8 | (uint32_t)at[2] << 16 | (uint32_t)at[3] << 24;
+}
+
+static void list_root(const uint8_t *image, uint32_t sectors) {
+    if (sectors <= PRIMARY_VOLUME || memcmp(image + PRIMARY_VOLUME * DATA_SECTOR + 1, "CD001", 5)) {
+        printf("no ISO 9660 volume\n");
+        return;
+    }
+    const uint8_t *root = image + PRIMARY_VOLUME * DATA_SECTOR + ROOT_RECORD;
+    uint32_t extent = le32(root + 2), size = le32(root + 10);
+    if (extent + (size + DATA_SECTOR - 1) / DATA_SECTOR > sectors) {
+        printf("root directory past the end of the disc\n");
+        return;
+    }
+    printf("volume %.32s, root directory:\n", (const char *)image + PRIMARY_VOLUME * DATA_SECTOR + 40);
+    for (uint32_t offset = 0; offset < size;) {
+        const uint8_t *record = image + extent * DATA_SECTOR + offset;
+        if (!record[0]) {
+            offset = (offset / DATA_SECTOR + 1) * DATA_SECTOR;
+            continue;
+        }
+        if (!(record[25] & 0x02)) printf("  %.*s %u bytes\n", record[32], (const char *)record + 33, le32(record + 10));
+        offset += record[0];
+    }
+}
+
+static int read_data_disc(const char *output, uint32_t sectors) {
+    uint8_t *image = calloc(sectors, DATA_SECTOR);
+    struct timespec began;
+    clock_gettime(CLOCK_MONOTONIC, &began);
+    for (uint32_t lba = 0; lba < sectors; lba += READ_SECTORS) {
+        uint32_t count = sectors - lba < READ_SECTORS ? sectors - lba : READ_SECTORS;
+        uint8_t packet[12] = { 0x28, 0, (uint8_t)(lba >> 24), (uint8_t)(lba >> 16), (uint8_t)(lba >> 8), (uint8_t)lba, 0, (uint8_t)(count >> 8), (uint8_t)count };
+        command(packet);
+        int length = 0;
+        int result = libusb_bulk_transfer(device, EP_DATA, image + (size_t)lba * DATA_SECTOR, (int)(count * DATA_SECTOR), &length, 3000);
+        if (result < 0 || length != (int)(count * DATA_SECTOR)) fail("READ(10) data", result);
+    }
+    double seconds = since(&began);
+    status_t state = test_unit_ready();
+    printf("READ(10) %u sectors in %.2f s (%.0f KB/s): status %02x\n", sectors, seconds, sectors * 2.0 / seconds, state.status);
+    list_root(image, sectors);
+    FILE *file = fopen(output, "wb");
+    if (!file) fail(output, 0);
+    fwrite(image, DATA_SECTOR, sectors, file);
+    fclose(file);
+    printf("wrote %s\n", output);
+    free(image);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *output = argc > 1 ? argv[1] : "changer.wav";
     int slot = argc > 2 ? atoi(argv[2]) : 0;
@@ -152,13 +209,24 @@ int main(int argc, char **argv) {
     length = data_command(toc, reply, sizeof reply);
     printf("READ TOC: %d bytes, tracks %d-%d\n", length, reply[2], reply[3]);
     uint32_t start = 0, lead_out = 0;
+    bool data = false;
     for (int offset = 4; offset + 8 <= length; offset += 8) {
         uint32_t lba = msf_lba(reply + offset + 4);
         printf("  track %02x control %02x at %02d:%02d:%02d (LBA %u)\n", reply[offset + 2], reply[offset + 1], reply[offset + 5], reply[offset + 6], reply[offset + 7], lba);
-        if (reply[offset + 2] == 1) start = lba;
+        if (reply[offset + 2] == 1) {
+            start = lba;
+            data = reply[offset + 1] & CONTROL_DATA;
+        }
         if (reply[offset + 2] == 0xAA) lead_out = lba;
     }
     uint32_t sectors = lead_out - start;
+    if (data) {
+        result = read_data_disc(output, sectors);
+        libusb_release_interface(device, 0);
+        libusb_close(device);
+        libusb_exit(NULL);
+        return result;
+    }
 
     audio = calloc(sectors, SECTOR_BYTES);
     uint8_t play[12] = { 0xBE, 0x04, (uint8_t)(start >> 24), (uint8_t)(start >> 16), (uint8_t)(start >> 8), (uint8_t)start,

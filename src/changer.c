@@ -1,4 +1,4 @@
-/* Answer atapiusb.dll as its CD changer: ATAPI packets in class request 0xF1, ATA-style status on the interrupt endpoint, replies on bulk, and CD-DA from flash on the isochronous endpoint at 75 sectors a second. Discs come from the table CMake builds from CHANGER_DISCS, and loading one takes LOAD_US, as a mechanism would. */
+/* Answer atapiusb.dll as its CD changer: ATAPI packets in class request 0xF1, ATA-style status on the interrupt endpoint, replies on bulk, and CD-DA from flash on the isochronous endpoint at 75 sectors a second. Discs come from the table CMake builds from CHANGER_DISCS, and loading one takes LOAD_US, as a mechanism would. A data disc is an ISO 9660 image read with READ(10) over bulk; its TOC control byte has bit 6 set, which is what the Joyride's atapiusb.dll checks. */
 #include <stdio.h>
 #include <string.h>
 
@@ -23,6 +23,8 @@
 #define ERROR_ILLEGAL    0x54
 
 #define OP_TEST_UNIT_READY 0x00
+#define OP_PREVENT_ALLOW   0x1E
+#define OP_READ_10         0x28
 #define OP_READ_TOC        0x43
 #define OP_STOP            0x4E
 #define OP_LOAD_UNLOAD     0xA6
@@ -31,6 +33,10 @@
 #define OP_VENDOR_RESET    0xFF
 
 #define MAX_TRACKS         8
+#define DATA_SECTOR_BYTES  2048
+#define MAX_READ_SECTORS   16
+#define CONTROL_AUDIO      0x10
+#define CONTROL_DATA       0x41
 #define TOC_ENTRY          8
 #define CHANGER_LOADING    0x20
 #define MECHANISM_PLAYING  0x20
@@ -66,6 +72,10 @@ static bool disc_present(uint8_t slot) {
     return slot < CHANGER_SLOTS && changer_discs[slot].track_count > 0;
 }
 
+static bool data_disc(void) {
+    return changer_discs[current_slot].data;
+}
+
 static uint8_t track_count(void) {
     return changer_discs[current_slot].track_count;
 }
@@ -86,8 +96,13 @@ static uint32_t track_start(uint8_t number) {
     return lba;
 }
 
+static uint32_t data_sectors(void) {
+    const struct changer_track *image = track(0);
+    return (uint32_t)(image->end - (const uint8_t *)image->samples + DATA_SECTOR_BYTES - 1) / DATA_SECTOR_BYTES;
+}
+
 static uint32_t disc_sectors(void) {
-    return track_start(track_count());
+    return data_disc() ? data_sectors() : track_start(track_count());
 }
 
 static uint8_t first_loaded_slot(void) {
@@ -137,11 +152,14 @@ static void set_status(uint8_t new_status, uint8_t new_error) {
     status_changed();
 }
 
-static void send_reply(uint32_t length, uint32_t allocation) {
-    if (length > allocation) length = allocation;
+static void send_data(const uint8_t *data, uint32_t length) {
     data_pending = true;
-    usbd_edpt_xfer(rhport_in_use, CHANGER_EP_DATA, reply, (uint16_t)length, false);
+    usbd_edpt_xfer(rhport_in_use, CHANGER_EP_DATA, (uint8_t *)data, (uint16_t)length, false);
     set_status(STATUS_DATA, 0);
+}
+
+static void send_reply(uint32_t length, uint32_t allocation) {
+    send_data(reply, length > allocation ? allocation : length);
 }
 
 static void mechanism_status(uint32_t allocation) {
@@ -157,7 +175,7 @@ static void mechanism_status(uint32_t allocation) {
 }
 
 static void toc_entry(uint8_t *at, uint8_t number, uint32_t lba) {
-    at[1] = 0x10;
+    at[1] = data_disc() && number != 0xAA ? CONTROL_DATA : CONTROL_AUDIO;
     at[2] = number;
     put_msf(at + 4, lba);
 }
@@ -211,7 +229,23 @@ static void arm_audio(void) {
     status_changed();
 }
 
+static void read_data(uint32_t lba, uint32_t count) {
+    if (!data_disc() || count > MAX_READ_SECTORS || lba + count > data_sectors()) {
+        set_status(STATUS_ERROR, ERROR_ILLEGAL);
+        return;
+    }
+    if (!count) {
+        set_status(STATUS_READY, 0);
+        return;
+    }
+    send_data((const uint8_t *)track(0)->samples + lba * DATA_SECTOR_BYTES, count * DATA_SECTOR_BYTES);
+}
+
 static void start_play(uint32_t lba, uint32_t length) {
+    if (data_disc()) {
+        set_status(STATUS_ERROR, ERROR_ILLEGAL);
+        return;
+    }
     if (!length) {
         set_status(STATUS_READY, 0);
         return;
@@ -256,7 +290,8 @@ static void finish_load(void) {
     current_slot = loading_slot;
     position = 0;
 #if CFG_TUSB_DEBUG
-    printf("Slot %u loaded, %u tracks\r\n", current_slot + 1, track_count());
+    if (data_disc()) printf("Slot %u loaded, data disc, %lu sectors\r\n", current_slot + 1, (unsigned long)data_sectors());
+    else printf("Slot %u loaded, %u tracks\r\n", current_slot + 1, track_count());
 #endif
     set_status(STATUS_READY, 0);
 }
@@ -275,6 +310,11 @@ static void handle_packet(void) {
     case OP_MECHANISM: mechanism_status((uint32_t)packet[8] << 8 | packet[9]); break;
     case OP_READ_TOC: read_toc((uint32_t)packet[7] << 8 | packet[8]); break;
     case OP_LOAD_UNLOAD: start_load(packet[8]); break;
+    case OP_PREVENT_ALLOW: set_status(STATUS_READY, 0); break;
+    case OP_READ_10:
+        read_data((uint32_t)packet[2] << 24 | (uint32_t)packet[3] << 16 | (uint32_t)packet[4] << 8 | packet[5],
+                  (uint32_t)packet[7] << 8 | packet[8]);
+        break;
     case OP_READ_CD:
         start_play((uint32_t)packet[2] << 24 | (uint32_t)packet[3] << 16 | (uint32_t)packet[4] << 8 | packet[5],
                    (uint32_t)packet[6] << 16 | (uint32_t)packet[7] << 8 | packet[8]);
