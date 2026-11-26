@@ -1,0 +1,7 @@
+    .section .rodata.test_audio, "a"
+    .balign 4
+    .global test_audio
+    .global test_audio_end
+test_audio:
+    .incbin "@TEST_AUDIO@"
+test_audio_end:
