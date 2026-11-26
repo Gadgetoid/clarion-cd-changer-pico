@@ -1,4 +1,4 @@
-/* Drive the changer from a desktop over libusb as atapiusb.dll does: commands, status, mechanism status, TOC, then play the disc and save the isochronous audio as a WAV. */
+/* Drive the changer from a desktop over libusb as atapiusb.dll does: commands, status, optionally load a slot and wait for it, mechanism status, TOC, then play the disc and save the isochronous audio as a WAV. */
 #include <libusb.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -16,6 +16,8 @@
 #define WINDOW_PACKETS 7
 #define SECTOR_PACKETS 6
 #define SECTOR_BYTES   2352
+#define LOAD_POLL_MS   25
+#define LOAD_TIMEOUT_MS 16000
 
 static libusb_device_handle *device;
 
@@ -62,6 +64,29 @@ static int data_command(const uint8_t *packet, uint8_t *reply, int capacity) {
     return length;
 }
 
+static double since(const struct timespec *start) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (double)(now.tv_sec - start->tv_sec) + (now.tv_nsec - start->tv_nsec) / 1e9;
+}
+
+static void load_slot(int slot) {
+    uint8_t packet[12] = { 0xA6, 0, 0, 0, 0x03, 0, 0, 0, (uint8_t)(slot - 1) };
+    struct timespec began;
+    clock_gettime(CLOCK_MONOTONIC, &began);
+    command(packet);
+    status_t state = read_status();
+    printf("LOAD slot %d: status %02x error %02x\n", slot, state.status, state.error);
+    if (state.status & 0x01) fail("load refused", 0);
+    while ((state.status & 0x80) || !(state.status & 0x40)) {
+        if (since(&began) * 1000 > LOAD_TIMEOUT_MS) fail("load didn't finish", 0);
+        struct timespec pause = { 0, LOAD_POLL_MS * 1000000L };
+        nanosleep(&pause, NULL);
+        state = test_unit_ready();
+    }
+    printf("slot %d ready after %.2f s\n", slot, since(&began));
+}
+
 static uint32_t msf_lba(const uint8_t *msf) {
     return (uint32_t)(msf[1] * 60 + msf[2]) * 75 + msf[3] - 150;
 }
@@ -103,6 +128,7 @@ static void write_wav(const char *path, const uint8_t *samples, uint32_t bytes) 
 
 int main(int argc, char **argv) {
     const char *output = argc > 1 ? argv[1] : "changer.wav";
+    int slot = argc > 2 ? atoi(argv[2]) : 0;
     if (libusb_init(NULL) < 0) fail("libusb_init", 0);
     device = libusb_open_device_with_vid_pid(NULL, VENDOR_ID, PRODUCT_ID);
     if (!device) fail("no 0508:9871 device", 0);
@@ -111,13 +137,14 @@ int main(int argc, char **argv) {
 
     status_t state = test_unit_ready();
     printf("TEST UNIT READY: status %02x error %02x complete %02x lba %u\n", state.status, state.error, state.complete, state.lba);
+    if (slot) load_slot(slot);
 
     uint8_t reply[4096];
     static const uint8_t mechanism[12] = { 0xBD, 0, 0, 0, 0, 0, 0, 0, 0, 136 };
     int length = data_command(mechanism, reply, sizeof reply);
-    printf("MECHANISM STATUS: %d bytes, state %d, current slot %d, %d slots, discs", length, reply[0] >> 5 & 3, reply[0] & 0x1F, reply[5]);
-    for (int slot = 0; slot < reply[5] && 8 + slot * 4 < length; slot++) {
-        if (reply[8 + slot * 4] & 0x80) printf(" %d", slot);
+    printf("MECHANISM STATUS: %d bytes, state %d, current slot %d, %d slots, discs in", length, reply[0] >> 5 & 3, (reply[0] & 0x1F) + 1, reply[5]);
+    for (int index = 0; index < reply[5] && 8 + index * 4 < length; index++) {
+        if (reply[8 + index * 4] & 0x80) printf(" %d", index + 1);
     }
     printf("\n");
 

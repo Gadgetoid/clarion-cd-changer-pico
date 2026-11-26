@@ -1,4 +1,4 @@
-/* Answer atapiusb.dll as its CD changer: ATAPI packets in class request 0xF1, ATA-style status on the interrupt endpoint, replies on bulk, and CD-DA from flash on the isochronous endpoint at 75 sectors a second. */
+/* Answer atapiusb.dll as its CD changer: ATAPI packets in class request 0xF1, ATA-style status on the interrupt endpoint, replies on bulk, and CD-DA from flash on the isochronous endpoint at 75 sectors a second. Discs come from the table CMake builds from CHANGER_DISCS, and loading one takes LOAD_US, as a mechanism would. */
 #include <stdio.h>
 #include <string.h>
 
@@ -9,10 +9,12 @@
 
 #include "changer.h"
 #include "diagnostics.h"
+#include "discs.h"
 
 #define REQUEST_PACKET   0xF1
 #define PACKET_LENGTH    12
 
+#define STATUS_BUSY      0x80
 #define STATUS_READY     0x50
 #define STATUS_DATA      0x58
 #define STATUS_ERROR     0x51
@@ -28,7 +30,11 @@
 #define OP_READ_CD         0xBE
 #define OP_VENDOR_RESET    0xFF
 
-#define SLOTS              6
+#define MAX_TRACKS         8
+#define TOC_ENTRY          8
+#define CHANGER_LOADING    0x20
+#define MECHANISM_PLAYING  0x20
+#define LOAD_US            1500000
 #define SECTOR_BYTES       2352
 #define SECTOR_FRAMES      588
 #define SECTORS_PER_SECOND 75
@@ -38,13 +44,10 @@
 #define LEAD_IN_FRAMES     150
 #define STATUS_POLL_US     10000
 
-extern const int16_t test_audio[];
-extern const uint8_t test_audio_end[];
-
 static const tusb_desc_endpoint_t *audio_endpoint;
 static uint8_t rhport_in_use;
 static uint8_t packet[PACKET_LENGTH];
-static uint8_t reply[SLOTS * 4 + 8 > 40 ? SLOTS * 4 + 8 : 40];
+static uint8_t reply[4 + TOC_ENTRY * (MAX_TRACKS + 1)];
 static uint8_t status_packet[CHANGER_STATUS_PACKET];
 static uint8_t sector[SECTOR_BYTES];
 
@@ -53,20 +56,45 @@ static uint32_t position;
 static bool status_armed, status_dirty, data_pending, configured;
 static uint64_t status_polled_at;
 
-static uint8_t current_slot;
+static uint8_t current_slot, loading_slot;
+static bool loading;
+static uint64_t loaded_at;
 static bool playing, window_has_sector;
 static uint32_t play_lba, play_end, sectors_sent, frames_playing, audio_packets;
 
-static uint32_t sample_count(void) {
-    return (uint32_t)((test_audio_end - (const uint8_t *)test_audio) / sizeof(int16_t));
+static bool disc_present(uint8_t slot) {
+    return slot < CHANGER_SLOTS && changer_discs[slot].track_count > 0;
+}
+
+static uint8_t track_count(void) {
+    return changer_discs[current_slot].track_count;
+}
+
+static const struct changer_track *track(uint8_t number) {
+    return &changer_tracks[changer_discs[current_slot].first_track + number];
+}
+
+static uint32_t track_samples(uint8_t number) {
+    return (uint32_t)((track(number)->end - (const uint8_t *)track(number)->samples) / sizeof(int16_t));
+}
+
+static uint32_t track_start(uint8_t number) {
+    uint32_t lba = 0;
+    for (uint8_t earlier = 0; earlier < number; earlier++) {
+        lba += (track_samples(earlier) + SECTOR_FRAMES - 1) / SECTOR_FRAMES + TAIL_SECTORS;
+    }
+    return lba;
 }
 
 static uint32_t disc_sectors(void) {
-    return (sample_count() + SECTOR_FRAMES - 1) / SECTOR_FRAMES + TAIL_SECTORS;
+    return track_start(track_count());
 }
 
-static bool disc_present(uint8_t slot) {
-    return slot == 0;
+static uint8_t first_loaded_slot(void) {
+    for (uint8_t slot = 0; slot < CHANGER_SLOTS; slot++) {
+        if (disc_present(slot)) return slot;
+    }
+    return 0;
 }
 
 static void put_be16(uint8_t *at, uint32_t value) {
@@ -118,34 +146,40 @@ static void send_reply(uint32_t length, uint32_t allocation) {
 
 static void mechanism_status(uint32_t allocation) {
     memset(reply, 0, sizeof reply);
-    reply[0] = current_slot & 0x1F;
-    reply[1] = playing ? 0x20 : 0x00;
+    reply[0] = (current_slot & 0x1F) | (loading ? CHANGER_LOADING : 0);
+    reply[1] = playing ? MECHANISM_PLAYING : 0x00;
     reply[2] = (uint8_t)(position >> 16);
     put_be16(reply + 3, position);
-    reply[5] = SLOTS;
-    put_be16(reply + 6, SLOTS * 4);
-    for (uint8_t slot = 0; slot < SLOTS; slot++) reply[8 + slot * 4] = disc_present(slot) ? 0x80 : 0x00;
-    send_reply(8 + SLOTS * 4, allocation);
+    reply[5] = CHANGER_SLOTS;
+    put_be16(reply + 6, CHANGER_SLOTS * 4);
+    for (uint8_t slot = 0; slot < CHANGER_SLOTS; slot++) reply[8 + slot * 4] = disc_present(slot) ? 0x80 : 0x00;
+    send_reply(8 + CHANGER_SLOTS * 4, allocation);
+}
+
+static void toc_entry(uint8_t *at, uint8_t number, uint32_t lba) {
+    at[1] = 0x10;
+    at[2] = number;
+    put_msf(at + 4, lba);
 }
 
 static void read_toc(uint32_t allocation) {
+    uint8_t tracks = track_count();
     memset(reply, 0, sizeof reply);
-    put_be16(reply, 2 + 2 * 8);
+    put_be16(reply, 2 + (tracks + 1) * TOC_ENTRY);
     reply[2] = 1;
-    reply[3] = 1;
-    reply[5] = 0x10;
-    reply[6] = 1;
-    put_msf(reply + 8, 0);
-    reply[13] = 0x10;
-    reply[14] = 0xAA;
-    put_msf(reply + 16, disc_sectors());
-    send_reply(4 + 2 * 8, allocation);
+    reply[3] = tracks;
+    for (uint8_t number = 0; number < tracks; number++) toc_entry(reply + 4 + number * TOC_ENTRY, number + 1, track_start(number));
+    toc_entry(reply + 4 + tracks * TOC_ENTRY, 0xAA, disc_sectors());
+    send_reply(4 + (tracks + 1) * TOC_ENTRY, allocation);
 }
 
 static void fill_sector(uint32_t lba) {
-    uint32_t first = lba * SECTOR_FRAMES, total = sample_count();
+    uint8_t number = 0;
+    while (number + 1 < track_count() && lba >= track_start(number + 1)) number++;
+    const int16_t *samples = track(number)->samples;
+    uint32_t first = (lba - track_start(number)) * SECTOR_FRAMES, total = track_samples(number);
     for (uint32_t frame = 0; frame < SECTOR_FRAMES; frame++) {
-        int16_t sample = first + frame < total ? test_audio[first + frame] : 0;
+        int16_t sample = first + frame < total ? samples[first + frame] : 0;
         uint8_t *at = sector + frame * 4;
         at[0] = at[2] = (uint8_t)sample;
         at[1] = at[3] = (uint8_t)((uint16_t)sample >> 8);
@@ -202,8 +236,37 @@ static void stop_play(void) {
     set_status(STATUS_READY, 0);
 }
 
+static void start_load(uint8_t slot) {
+    if (!disc_present(slot)) {
+#if CFG_TUSB_DEBUG
+        printf("Slot %u is empty\r\n", slot + 1);
+#endif
+        set_status(STATUS_ERROR, ERROR_NOT_READY);
+        return;
+    }
+    if (playing) stop_play();
+    loading_slot = slot;
+    loading = true;
+    loaded_at = time_us_64() + LOAD_US;
+    set_status(STATUS_BUSY, 0);
+}
+
+static void finish_load(void) {
+    loading = false;
+    current_slot = loading_slot;
+    position = 0;
+#if CFG_TUSB_DEBUG
+    printf("Slot %u loaded, %u tracks\r\n", current_slot + 1, track_count());
+#endif
+    set_status(STATUS_READY, 0);
+}
+
 static void handle_packet(void) {
     diagnostics_reached(STAGE_COMMAND);
+    if (loading && packet[0] != OP_MECHANISM) {
+        set_status(STATUS_BUSY, 0);
+        return;
+    }
     switch (packet[0]) {
     case OP_TEST_UNIT_READY:
         if (disc_present(current_slot)) set_status(STATUS_READY, 0);
@@ -211,14 +274,7 @@ static void handle_packet(void) {
         break;
     case OP_MECHANISM: mechanism_status((uint32_t)packet[8] << 8 | packet[9]); break;
     case OP_READ_TOC: read_toc((uint32_t)packet[7] << 8 | packet[8]); break;
-    case OP_LOAD_UNLOAD:
-        if (packet[8] < SLOTS && disc_present(packet[8])) {
-            current_slot = packet[8];
-            set_status(STATUS_READY, 0);
-        } else {
-            set_status(STATUS_ERROR, ERROR_NOT_READY);
-        }
-        break;
+    case OP_LOAD_UNLOAD: start_load(packet[8]); break;
     case OP_READ_CD:
         start_play((uint32_t)packet[2] << 24 | (uint32_t)packet[3] << 16 | (uint32_t)packet[4] << 8 | packet[5],
                    (uint32_t)packet[6] << 16 | (uint32_t)packet[7] << 8 | packet[8]);
@@ -240,11 +296,11 @@ static void changer_init(void) {
 static void changer_reset(uint8_t rhport) {
     (void)rhport;
     configured = false;
-    status_armed = status_dirty = data_pending = playing = false;
+    status_armed = status_dirty = data_pending = playing = loading = false;
     status = STATUS_READY;
     error = 0;
     position = 0;
-    current_slot = 0;
+    current_slot = first_loaded_slot();
 }
 
 static uint16_t changer_open(uint8_t rhport, const tusb_desc_interface_t *interface, uint16_t max_length) {
@@ -329,6 +385,7 @@ void tud_sof_cb(uint32_t frame_count) {
 }
 
 void changer_task(void) {
+    if (loading && time_us_64() >= loaded_at) finish_load();
     if (!configured || status_armed || data_pending) return;
     if (time_us_64() - status_polled_at >= STATUS_POLL_US) arm_status();
 }

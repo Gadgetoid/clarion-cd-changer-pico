@@ -1,6 +1,6 @@
 # clarion-cd-changer-pico
 
-A Raspberry Pi Pico (RP2040) or Pico 2 (RP2350) that pretends to be the USB CD changer of the Clarion AutoPC 310C and Clarion Joyride. Their stock `atapiusb.dll` should take it as a 6-slot changer with one audio disc, whose single track plays a short "Hello World, I am a CD changer" clip stored in flash.
+A Raspberry Pi Pico (RP2040) or Pico 2 (RP2350) that pretends to be the USB CD changer of the Clarion AutoPC 310C and Clarion Joyride. Their stock `atapiusb.dll` should take it as a 6-slot changer holding audio discs stored in flash. By default slots 1, 2 and 4 hold discs whose tracks say which disc and track they are ("Hello, I am disc 2"), disc 1 has two tracks, and slots 3, 5 and 6 are empty.
 
 The protocol below comes from reverse engineering the 310C's driver; the Joyride's is a rewrite with the same transport. A Joyride detects it on its changer port. Playback, and the 310C, are untested.
 
@@ -15,16 +15,16 @@ The protocol below comes from reverse engineering the 310C's driver; the Joyride
   - A packet stays armed for the host's next poll. When something changes while one is armed, a fresh one replaces it as soon as the old one is read.
 - **Supported commands:**
   - TEST UNIT READY
-  - MECHANISM STATUS: 6 slots, disc in slot 0
-  - READ TOC: one audio track from LBA 0, plus the lead-out
-  - LOAD/UNLOAD: change slot
+  - MECHANISM STATUS: 6 slots and which hold discs. While a disc loads, the changer state is "load in progress".
+  - READ TOC: the loaded disc's tracks, plus the lead-out
+  - LOAD/UNLOAD: load the disc in the slot in byte 8 (0 for slot 1). It's busy (status 0x80) for 1.5 seconds, then ready, as a mechanism would be; every command but MECHANISM STATUS gets busy until then. An empty slot is refused (0x51, error 0x24) and the loaded disc stays.
   - READ CD: play a range
   - STOP, and the vendor reset 0xFF 0x08
 - **Audio:**
   - CD-DA: 44.1 kHz, 16-bit, stereo, little-endian.
   - Each 2352-byte sector goes out as six 392-byte isochronous packets then an empty one, matching the driver's 7-frame windows.
   - Paced by start-of-frame to 75 sectors a second.
-  - The flash clip is mono and is duplicated to both channels. The disc ends with a second of silence.
+  - The clips are mono and are duplicated to both channels. Each track ends with a second of silence.
 
 ## Diagnostic LED
 
@@ -58,11 +58,28 @@ cmake --build build-pico
 
 `PICO_BOARD` can be `pico`, `pico2`, `pico_w` or `pico2_w`.
 
-`-DCHANGER_USB_LOG=ON` prints TinyUSB's device log (bus resets, setup requests, transfers) and each ATAPI packet with the status it produced on UART0: GPIO0 TX, 115200 baud. RP2040 builds enable the SDK's workaround for erratum RP2040-E5 (missed end of bus reset behind a hub). It only acts on B0/B1 silicon and uses GPIO15 briefly after each reset.
+`-DCHANGER_USB_LOG=ON` prints TinyUSB's device log (bus resets, setup requests, transfers) each ATAPI packet with the status it produced, and each slot load on UART0: GPIO0 TX, 115200 baud. RP2040 builds enable the SDK's workaround for erratum RP2040-E5 (missed end of bus reset behind a hub). It only acts on B0/B1 silicon and uses GPIO15 briefly after each reset.
 
 Pico SDK 2.3.0 or later, with TinyUSB 0.21.0 or later in its `lib/tinyusb`. SDK 2.3.0 pins TinyUSB 0.18.0, so check out the newer one first: `git -C /path/to/pico-sdk/lib/tinyusb checkout 0.21.0`. Copy `clarion-cd-changer-pico.uf2` to the board in BOOTSEL mode.
 
-`tools/make-test-audio.sh ["TEXT" [OUTPUT]]` remakes `audio/hello.raw` with macOS `say` and `afconvert`. `-DTEST_AUDIO=FILE` builds with any other 16-bit little-endian mono 44.1 kHz raw file.
+`-DCHANGER_DISCS=...` sets the discs: a list of `SLOT:TRACK[,TRACK...]`, slots 1-6, up to 8 tracks a disc, each track a 16-bit little-endian mono 44.1 kHz raw file, relative to the source folder. The default is
+
+```
+1:audio/disc1-track1.raw,audio/disc1-track2.raw;2:audio/disc2.raw;4:audio/disc4.raw
+```
+
+`tools/make-test-audio.sh TEXT OUTPUT.raw` makes a clip with macOS `say` and `afconvert`.
+
+## Testing from a desktop
+
+`tools/host_check.c` drives the changer over libusb as `atapiusb.dll` does, plays the loaded disc and saves what it streamed as a WAV:
+
+```sh
+cc -o host_check tools/host_check.c $(pkg-config --cflags --libs libusb-1.0)
+./host_check disc2.wav 2
+```
+
+The second argument loads a slot first and reports how long it took.
 
 ## Connecting
 

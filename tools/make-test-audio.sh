@@ -1,7 +1,11 @@
 #!/bin/sh
 set -e
-text=${1:-"Hello World, I am a CD changer."}
-output=${2:-"$(dirname "$0")/../audio/hello.raw"}
+if [ $# -ne 2 ]; then
+    echo "usage: $0 TEXT OUTPUT.raw" >&2
+    exit 1
+fi
+text=$1
+output=$2
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 say -o "$work/speech.aiff" "$text"
